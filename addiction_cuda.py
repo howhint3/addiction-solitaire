@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+from starting_board import GAP, make_deal, normalize_template
+
 STRATEGIES = ('Random', 'Priority', 'Lookahead')
 MASK32 = 0xffffffff
 HISTORY_CAPACITY = 512
@@ -65,10 +67,8 @@ class XorShift32:
             values[index], values[other] = values[other], values[index]
 
 
-def _make_deal(seed, deal_index):
-    board = [(s, r) for s in range(4) for r in range(2, 14)] + [None] * 4
-    XorShift32(_seed_state(seed, deal_index, 0)).shuffle(board)
-    return board
+def _make_deal(seed, deal_index, starting_board=None):
+    return make_deal(starting_board, XorShift32(_seed_state(seed, deal_index, 0)))
 
 
 def _check_stopped(stop_event):
@@ -76,10 +76,11 @@ def _check_stopped(stop_event):
         raise InterruptedError('Simulation stopped')
 
 
-def _cpu_deal(seed, deal_index, chosen='Priority', preview=True, stop_event=None):
+def _cpu_deal(seed, deal_index, chosen='Priority', preview=True, stop_event=None,
+              starting_board=None):
     """Exact replay with the original Python engine; also handles GPU overflow."""
     reference = importlib.import_module('addiction_visual')
-    initial = _make_deal(seed, deal_index)
+    initial = _make_deal(seed, deal_index, starting_board)
     results = {}
     frame = None
     for strategy_index, strategy in enumerate(STRATEGIES):
@@ -96,14 +97,14 @@ def _cpu_deal(seed, deal_index, chosen='Priority', preview=True, stop_event=None
     return results, frame
 
 
-def _preview_deal(seed, deal_index, chosen, stop_event=None):
+def _preview_deal(seed, deal_index, chosen, stop_event=None, starting_board=None):
     reference = importlib.import_module('addiction_visual')
     strategy_index = STRATEGIES.index(chosen)
     frame = None
     def callback(board, steps, redeals, move):
         nonlocal frame
         frame = (board.copy(), deal_index + 1, chosen, steps, redeals, move)
-    won, _, _ = reference.play(_make_deal(seed, deal_index), chosen,
+    won, _, _ = reference.play(_make_deal(seed, deal_index, starting_board), chosen,
                               XorShift32(_seed_state(seed, deal_index, strategy_index + 1)),
                               callback, stop=stop_event)
     if won is None:
@@ -113,6 +114,7 @@ def _preview_deal(seed, deal_index, chosen, stop_event=None):
 
 CUDA_SOURCE = r"""
 #define GAP 255
+#define RANDOM_CELL 254
 #define HISTORY_CAPACITY 512
 typedef unsigned int u32;
 typedef unsigned long long u64;
@@ -349,16 +351,31 @@ __device__ int play_game(const u8 *initial, int strategy, u32 rng,
     return 0;
 }
 extern "C" __global__ void simulate_deals(u32 count, u32 first_deal, u64 seed,
-                                         u32 *output, u8 *overflow) {
+                                         const u8 *starting_board, u32 *output, u8 *overflow) {
     u32 index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= count) return;
     u32 deal = first_deal + index;
-    u8 initial[52];
-    for (int i = 0; i < 52; ++i) initial[i] = i < 48 ? i : GAP;
+    u8 initial[52], remaining[52];
+    bool preset[48] = {false};
+    int preset_gaps = 0;
+    for (int i = 0; i < 52; ++i) {
+        u8 card = starting_board[i];
+        if (card == GAP) ++preset_gaps;
+        else if (card != RANDOM_CELL) preset[card] = true;
+    }
+    // The same canonical pool order as starting_board.make_deal on the CPU.
+    int remaining_count = 0;
+    for (int i = 0; i < 48; ++i) if (!preset[i]) remaining[remaining_count++] = (u8)i;
+    for (int i = preset_gaps; i < 4; ++i) remaining[remaining_count++] = GAP;
     u32 rng = nonzero(seed_state(seed, deal, 0));
-    for (int i = 51; i > 0; --i) {
+    for (int i = remaining_count - 1; i > 0; --i) {
         int other = randbelow(&rng, i + 1);
-        u8 temp = initial[i]; initial[i] = initial[other]; initial[other] = temp;
+        u8 temp = remaining[i]; remaining[i] = remaining[other]; remaining[other] = temp;
+    }
+    int next = 0;
+    for (int i = 0; i < 52; ++i) {
+        u8 card = starting_board[i];
+        initial[i] = card == RANDOM_CELL ? remaining[next++] : card;
     }
     overflow[index] = 0;
     for (int strategy = 0; strategy < 3; ++strategy) {
@@ -463,6 +480,7 @@ class CudaSimulator:
             'cuMemAlloc_v2': [C.POINTER(C.c_ulonglong), C.c_size_t],
             'cuMemFree_v2': [C.c_ulonglong],
             'cuMemcpyDtoH_v2': [C.c_void_p, C.c_ulonglong, C.c_size_t],
+            'cuMemcpyHtoD_v2': [C.c_ulonglong, C.c_void_p, C.c_size_t],
             'cuLaunchKernel': [C.c_void_p, C.c_uint, C.c_uint, C.c_uint,
                                C.c_uint, C.c_uint, C.c_uint, C.c_uint,
                                C.c_void_p, C.c_void_p, C.c_void_p],
@@ -539,25 +557,34 @@ class CudaSimulator:
         finally:
             self.nvrtc.nvrtcDestroyProgram(C.byref(program))
 
-    def _run_raw(self, count, first_deal, seed):
+    def _run_raw(self, count, first_deal, seed, starting_board=None):
         if not self.context.value:
             raise RuntimeError('The CUDA simulator is closed')
         if not 1 <= count <= self.MAX_BATCH_SIZE:
             raise ValueError(f'CUDA batch size must be between 1 and {self.MAX_BATCH_SIZE}')
         if not 0 <= first_deal <= MASK32 - count + 1:
             raise ValueError('Deal index is outside the supported range')
+        template = normalize_template(starting_board)
+        encoded_template = (C.c_ubyte * 52)(*(
+            254 if cell is None else 255 if cell == GAP else cell[0] * 12 + cell[1] - 2
+            for cell in template))
         self._check(self.driver.cuCtxSetCurrent(self.context), 'select CUDA context')
         output = (C.c_uint * (count * 6))()
         flags = (C.c_ubyte * count)()
-        device_output, device_flags = C.c_ulonglong(), C.c_ulonglong()
+        device_output, device_flags, device_template = C.c_ulonglong(), C.c_ulonglong(), C.c_ulonglong()
         try:
             self._check(self.driver.cuMemAlloc_v2(C.byref(device_output), C.sizeof(output)), 'allocate GPU results')
             self._check(self.driver.cuMemAlloc_v2(C.byref(device_flags), C.sizeof(flags)), 'allocate GPU flags')
+            self._check(self.driver.cuMemAlloc_v2(C.byref(device_template), C.sizeof(encoded_template)),
+                        'allocate GPU starting board')
+            self._check(self.driver.cuMemcpyHtoD_v2(device_template, encoded_template, C.sizeof(encoded_template)),
+                        'copy the starting board to the GPU')
             count_arg, first_arg = C.c_uint(count), C.c_uint(first_deal)
             seed_arg = C.c_ulonglong(seed & 0xffffffffffffffff)
-            args = (C.c_void_p * 5)(
+            args = (C.c_void_p * 6)(
                 C.cast(C.byref(count_arg), C.c_void_p), C.cast(C.byref(first_arg), C.c_void_p),
-                C.cast(C.byref(seed_arg), C.c_void_p), C.cast(C.byref(device_output), C.c_void_p),
+                C.cast(C.byref(seed_arg), C.c_void_p), C.cast(C.byref(device_template), C.c_void_p),
+                C.cast(C.byref(device_output), C.c_void_p),
                 C.cast(C.byref(device_flags), C.c_void_p))
             started = time.perf_counter()
             self._check(self.driver.cuLaunchKernel(self.function, (count + 127) // 128, 1, 1,
@@ -570,24 +597,28 @@ class CudaSimulator:
                        for s in range(3)] for i in range(count)]
             return values, list(flags)
         finally:
+            if device_template.value:
+                self.driver.cuMemFree_v2(device_template)
             if device_flags.value:
                 self.driver.cuMemFree_v2(device_flags)
             if device_output.value:
                 self.driver.cuMemFree_v2(device_output)
 
-    def run_batch(self, count, first_deal, seed, chosen='Priority', stop_event=None):
+    def run_batch(self, count, first_deal, seed, chosen='Priority', stop_event=None,
+                  starting_board=None):
         if chosen not in STRATEGIES:
             raise ValueError(f'Unknown strategy: {chosen}')
         count, first_deal, seed = int(count), int(first_deal), int(seed)
+        template = normalize_template(starting_board)
         _check_stopped(stop_event)
-        values, flags = self._run_raw(count, first_deal, seed)
+        values, flags = self._run_raw(count, first_deal, seed, template)
         results = {strategy: [0, 0, 0] for strategy in STRATEGIES}
         self.last_fallback_count = sum(bool(flag) for flag in flags)
         for index, flag in enumerate(flags):
             _check_stopped(stop_event)
             if flag:
                 replay, _ = _cpu_deal(seed, first_deal + index, chosen, preview=False,
-                                      stop_event=stop_event)
+                                      stop_event=stop_event, starting_board=template)
                 for strategy in STRATEGIES:
                     for field in range(3):
                         results[strategy][field] += replay[strategy][field]
@@ -598,7 +629,8 @@ class CudaSimulator:
                     results[strategy][1] += 1
                     results[strategy][2] += moves
         _check_stopped(stop_event)
-        preview = _preview_deal(seed, first_deal + count - 1, chosen, stop_event=stop_event)
+        preview = _preview_deal(seed, first_deal + count - 1, chosen, stop_event=stop_event,
+                                starting_board=template)
         return results, preview
 
     def close(self):

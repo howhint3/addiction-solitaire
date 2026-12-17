@@ -6,11 +6,19 @@ Watch a game of Addiction Solitaire or compare three strategies on identical sta
 
 Use Python 3 with Tkinter and a desktop display. Tested with Python 3.13. CPU mode uses only the standard library.
 
-Keep the three Python files in the same folder, then run:
+Keep the application Python files in the same folder, then run:
 
 ```sh
 python addiction_visual.py
 ```
+
+## Set the starting board
+
+The **Starting board** tab opens as a blank 4×13 grid. Enter any cards you want to preset, such as `2S`, `10H`, `QD`, or `KC`. Suits are `S` (spades), `H` (hearts), `D` (diamonds), and `C` (clubs); suit symbols also work. Use **Gap** to preset one of the four empty spaces.
+
+Leave any cell blank to draw randomly from the remaining deck. Every new game shuffles the unused cards and remaining gaps, while your preset cards keep their starting positions. All three strategies receive the same completed starting board for each comparison. Presets work in watched games and CPU/GPU simulations, and stay in the editor until you choose **Clear presets**.
+
+Each card can appear only once, with at most four preset gaps. Invalid entries are highlighted before a run starts. Presets set the opening deal; normal moves and reshuffle rules apply during play.
 
 ## Choose a run
 
@@ -55,13 +63,16 @@ The GPU follows the same game rules and strategy choices as the CPU. If a deal e
 ## Tests
 
 ```sh
-python -m unittest -v test_addiction_rules
+python -m unittest -v
 ```
 
-The 18 checks cover setup, legal moves, winning layouts, shuffle preservation and limits, strategy priorities, elapsed-time display, and CPU/GPU agreement. CUDA checks are skipped when a supported GPU or compiler is unavailable.
+The 35 checks cover setup, legal moves, winning layouts, shuffle preservation and limits, strategy priorities, elapsed-time display, starting-board input and validation, fresh random fills with preset preservation, and CPU/GPU agreement. CUDA checks are skipped when a supported GPU or compiler is unavailable.
 
 ## Files
 
 - `addiction_visual.py` — interface, CPU rules, strategies, and process management
 - `addiction_cuda.py` — optional CUDA compiler and batch engine
+- `starting_board.py` — shared preset validation, card input, and deal generation
 - `test_addiction_rules.py` — rule and strategy conformance tests
+- `test_starting_board.py` — preset dealing and CPU/GPU conformance tests
+- `test_starting_board_ui.py` — editor and watched/comparison run checks

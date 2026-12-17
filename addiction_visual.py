@@ -11,6 +11,8 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
+from starting_board import GAP, format_cell, make_deal, normalize_template, parse_cell
+
 DECK = [(s, r) for s in range(4) for r in range(2, 14)] + [None] * 4
 SUITS = ('♠', '♥', '♦', '♣')
 STRATEGIES = ('Random', 'Priority', 'Lookahead')
@@ -155,7 +157,8 @@ def card_name(card):
     return {11: 'J', 12: 'Q', 13: 'K'}.get(rank, str(rank)) + SUITS[suit]
 
 
-def run_simulation(n, chosen, mode, events, board_updates, stop_event, delay_value, engine='Auto'):
+def run_simulation(n, chosen, mode, events, board_updates, stop_event, delay_value, engine='Auto',
+                   starting_board=None):
     """Run calculations in a child process; no Tk objects cross this boundary."""
     results = {s: [0, 0, 0] for s in STRATEGIES}
     completed = 0
@@ -181,6 +184,7 @@ def run_simulation(n, chosen, mode, events, board_updates, stop_event, delay_val
                 pass
 
     try:
+        starting_board = normalize_template(starting_board)
         use_gpu = mode == 'compare' and (engine == 'GPU' or (engine == 'Auto' and n >= 512))
         if use_gpu:
             gpu = None
@@ -194,7 +198,8 @@ def run_simulation(n, chosen, mode, events, board_updates, stop_event, delay_val
                 while completed < n and not stop_event.is_set():
                     count = min(batch_size, n - completed)
                     batch_results, frame = gpu.run_batch(count, completed, seed, chosen,
-                                                        stop_event=stop_event)
+                                                        stop_event=stop_event,
+                                                        starting_board=starting_board)
                     for strategy in STRATEGIES:
                         row = batch_results[strategy]
                         if len(row) != 3 or row[1] != count or not 0 <= row[0] <= count or row[2] < 0:
@@ -233,8 +238,7 @@ def run_simulation(n, chosen, mode, events, board_updates, stop_event, delay_val
         for game in range(completed, n):
             if stop_event.is_set():
                 break
-            initial = DECK.copy()
-            deal_rng.shuffle(initial)
+            initial = make_deal(starting_board, deal_rng)
             report_due = (game == 0 or game == n - 1 or
                           time.monotonic() - last_progress_time >= 0.1)
             finished = True
@@ -305,6 +309,9 @@ class Simulator(tk.Tk):
         self.strategy = tk.StringVar(value='Priority')
         self.engine_choice = tk.StringVar(value='Auto')
         self.engine_info = tk.StringVar(value='Auto: GPU from 512 deals')
+        self.starting_cells = [tk.StringVar(value='') for _ in range(52)]
+        self.starting_entries = []
+        self.starting_summary = tk.StringVar(value='All 52 cells random. Each new deal uses a fresh shuffle.')
         self.speed = tk.DoubleVar(value=250)
         self.delay_ms = 250.0
         self.speed.trace_add('write', self.update_delay)
@@ -338,6 +345,14 @@ class Simulator(tk.Tk):
         style.map('Accent.TButton', background=[('active', '#359984')])
         style.configure('Horizontal.TProgressbar', background='#72d6c1',
                         troughcolor=PANEL, borderwidth=0)
+        style.configure('TNotebook', background=BG, borderwidth=0)
+        style.configure('TNotebook.Tab', padding=(16, 7), background=PANEL,
+                        foreground=MUTED)
+        style.map('TNotebook.Tab', background=[('selected', '#146247')],
+                  foreground=[('selected', 'white')])
+        style.configure('Starting.TEntry', fieldbackground='#f8fafc', foreground='#111827',
+                        padding=(3, 6))
+        style.configure('Invalid.Starting.TEntry', fieldbackground='#fee2e2', foreground='#991b1b')
         root = tk.Frame(self, bg=BG)
         root.pack(fill='both', expand=True, padx=20, pady=16)
 
@@ -391,15 +406,22 @@ class Simulator(tk.Tk):
         self.progress_bar.pack(side='right')
         tk.Label(progress_row, textvariable=self.elapsed, fg=MUTED, bg=BG).pack(side='right', padx=12)
 
-        board_header = tk.Frame(root, bg=BG)
-        board_header.pack(fill='x', pady=(12, 5))
+        self.board_tabs = ttk.Notebook(root)
+        self.board_tabs.pack(fill='both', expand=True, pady=(12, 8))
+        self.starting_frame = tk.Frame(self.board_tabs, bg=PANEL, padx=12, pady=10)
+        self.game_frame = tk.Frame(self.board_tabs, bg=BG)
+        self.board_tabs.add(self.starting_frame, text='Starting board')
+        self.board_tabs.add(self.game_frame, text='Game')
+        self.build_starting_board()
+        board_header = tk.Frame(self.game_frame, bg=BG)
+        board_header.pack(fill='x', pady=(8, 5))
         tk.Label(board_header, textvariable=self.board_title, fg='white', bg=BG,
                  font=('Segoe UI', 11, 'bold')).pack(side='left')
         tk.Label(board_header, textvariable=self.stats, fg=MUTED, bg=BG).pack(side='right')
-        self.canvas = tk.Canvas(root, bg='#146247', height=180, highlightthickness=0)
+        self.canvas = tk.Canvas(self.game_frame, bg='#146247', height=180, highlightthickness=0)
         self.canvas.pack(fill='both', expand=True)
         self.canvas.bind('<Configure>', lambda event: self.draw_board())
-        self.move_label = tk.Label(root, textvariable=self.move_text, fg='#fde68a', bg=BG,
+        self.move_label = tk.Label(self.game_frame, textvariable=self.move_text, fg='#fde68a', bg=BG,
                                    anchor='w', justify='left', font=('Segoe UI', 10))
         self.move_label.pack(fill='x', pady=(6, 8))
         self.move_label.bind('<Configure>', lambda event: self.move_label.configure(wraplength=event.width))
@@ -422,6 +444,120 @@ class Simulator(tk.Tk):
                  fg=MUTED, bg=BG, font=('Segoe UI', 9)).pack(anchor='w', pady=(7, 0))
         self.draw_board()
         self.draw_graph()
+
+    def build_starting_board(self):
+        parent = self.starting_frame
+        heading = tk.Frame(parent, bg=PANEL)
+        heading.pack(fill='x')
+        tk.Label(heading, text='STARTING BOARD FOR EVERY GAME', fg='white', bg=PANEL,
+                 font=('Segoe UI', 11, 'bold')).pack(side='left')
+        self.clear_starting_button = ttk.Button(heading, text='Clear presets',
+                                                command=self.clear_starting_board)
+        self.clear_starting_button.pack(side='right')
+        help_label = tk.Label(parent,
+                             text='Enter cards in any cells. Blank cells draw from the remaining deck, freshly shuffled each game.',
+                             fg=MUTED, bg=PANEL, anchor='w', justify='left')
+        help_label.pack(fill='x', pady=(4, 7))
+        help_label.bind('<Configure>', lambda event: help_label.configure(wraplength=event.width))
+        grid = tk.Frame(parent, bg=PANEL)
+        grid.pack(fill='x', pady=(0, 7))
+        for col in range(13):
+            grid.columnconfigure(col + 1, weight=1, uniform='cards')
+            tk.Label(grid, text=str(col + 1), bg=PANEL, fg=MUTED,
+                     font=('Segoe UI', 9)).grid(row=0, column=col + 1, pady=(0, 4))
+        for row in range(4):
+            tk.Label(grid, text=str(row + 1), bg=PANEL, fg='white',
+                     font=('Segoe UI', 10, 'bold')).grid(row=row + 1, column=0, padx=(0, 7))
+            for col in range(13):
+                index = row * 13 + col
+                entry = ttk.Entry(grid, textvariable=self.starting_cells[index], width=4,
+                                  justify='center', font=('Segoe UI', 12, 'bold'),
+                                  style='Starting.TEntry')
+                entry.grid(row=row + 1, column=col + 1, padx=2, pady=3, sticky='ew')
+                entry.bind('<FocusOut>', lambda event, i=index: self.format_starting_cell(i))
+                entry.bind('<Return>', lambda event, i=index: self.next_starting_cell(i))
+                self.starting_cells[index].trace_add('write', self.starting_board_changed)
+                self.starting_entries.append(entry)
+        legend = ('S = spades   H = hearts   D = diamonds   C = clubs   |   '
+                  'Cards: 2–10, J, Q, K (e.g. KS, 10H)   |   Gap = a preset empty slot')
+        label = tk.Label(parent, text=legend, fg=MUTED, bg=PANEL, anchor='w', justify='left',
+                         font=('Segoe UI', 9))
+        label.pack(fill='x')
+        label.bind('<Configure>', lambda event: label.configure(wraplength=event.width))
+        tk.Label(parent, textvariable=self.starting_summary, fg='#72d6c1', bg=PANEL,
+                 anchor='w', font=('Segoe UI', 10)).pack(fill='x', pady=(7, 0))
+
+    def starting_board_changed(self, *_):
+        for entry in self.starting_entries:
+            entry.configure(style='Starting.TEntry')
+        values = []
+        try:
+            values = [parse_cell(var.get()) for var in self.starting_cells]
+            normalize_template(values)
+        except ValueError:
+            self.starting_summary.set('Use each card once; up to 4 preset gaps. Invalid entries are highlighted when you start.')
+            return
+        cards = sum(value is not None and value != GAP for value in values)
+        gaps = values.count(GAP)
+        if not cards and not gaps:
+            self.starting_summary.set('All 52 cells random. Each new deal uses a fresh shuffle.')
+        else:
+            self.starting_summary.set(f'{cards} preset cards · {gaps} preset gaps · '
+                                      f'{values.count(None)} random cells. Presets apply to every starting deal.')
+
+    def clear_starting_board(self):
+        if self.running:
+            return
+        for var in self.starting_cells:
+            var.set('')
+        self.starting_entries[0].focus_set()
+
+    def format_starting_cell(self, index):
+        if self.running:
+            return
+        try:
+            value = parse_cell(self.starting_cells[index].get())
+        except ValueError:
+            return
+        self.starting_cells[index].set(format_cell(value))
+
+    def next_starting_cell(self, index):
+        self.format_starting_cell(index)
+        self.starting_entries[(index + 1) % 52].focus_set()
+        return 'break'
+
+    def requested_starting_board(self):
+        values, bad = [], []
+        positions = {}
+        gaps = []
+        for index, var in enumerate(self.starting_cells):
+            self.starting_entries[index].configure(style='Starting.TEntry')
+            try:
+                value = parse_cell(var.get())
+            except ValueError:
+                value = None
+                bad.append(index)
+            values.append(value)
+            if value == GAP:
+                gaps.append(index)
+            elif value is not None:
+                positions.setdefault(value, []).append(index)
+        for indices in positions.values():
+            if len(indices) > 1:
+                bad.extend(indices)
+        if len(gaps) > 4:
+            bad.extend(gaps)
+        if bad:
+            for index in bad:
+                self.starting_entries[index].configure(style='Invalid.Starting.TEntry')
+            self.board_tabs.select(self.starting_frame)
+            index = min(bad)
+            self.starting_entries[index].focus_set()
+            row, col = divmod(index, 13)
+            self.status.set(f'Check starting board row {row + 1}, column {col + 1}. '
+                            'Use cards such as KS or 10H once each, and no more than 4 Gap cells.')
+            return None
+        return normalize_template(values)
 
     def draw_board(self):
         c = self.canvas
@@ -530,6 +666,9 @@ class Simulator(tk.Tk):
     def begin_run(self, n, chosen, mode):
         if self.running:
             return
+        starting_board = self.requested_starting_board()
+        if starting_board is None:
+            return
         self.close_channels((self.events, self.board_updates))
         self.events = self.process_context.Queue()
         self.board_updates = self.process_context.Queue(maxsize=1)
@@ -546,6 +685,7 @@ class Simulator(tk.Tk):
         self.results = {name: [0, 0, 0] for name in STRATEGIES}
         self.board = None
         self.last_move = None
+        self.board_tabs.select(self.game_frame)
         self.progress_bar.configure(maximum=n, value=0)
         unit = 'game' if n == 1 else 'games'
         self.progress.set(f'0 / {n:,} {unit} completed' if mode == 'watch'
@@ -557,7 +697,7 @@ class Simulator(tk.Tk):
                         f'Comparing Random, Priority and Lookahead on {n:,} identical starting deals each.')
         self.stats.set('Dealing cards…')
         self.engine_info.set('CPU · animated playback' if mode == 'watch' else 'Starting…')
-        self.move_text.set('Dealing a fresh random board…' if mode == 'watch'
+        self.move_text.set('Dealing the starting board: preset cards stay in place; blank cells draw at random.' if mode == 'watch'
                            else 'Fast comparison: the board updates with a finished game, not with every move.')
         self.results_title.set(f'WATCH RESULTS  /  {chosen} only · coloured = wins · red = losses' if mode == 'watch'
                                else 'COMPARISON RESULTS  /  Coloured = wins · red = losses · finished games only')
@@ -566,7 +706,7 @@ class Simulator(tk.Tk):
         process = self.process_context.Process(
             target=run_simulation,
             args=(n, chosen, mode, self.events, self.board_updates,
-                  self.stop_event, self.shared_delay, self.engine_choice.get()),
+                  self.stop_event, self.shared_delay, self.engine_choice.get(), starting_board),
             daemon=True,
         )
         try:
@@ -585,6 +725,9 @@ class Simulator(tk.Tk):
         self.strategy_box.configure(state='disabled' if running else 'readonly')
         self.deals_box.configure(state=state)
         self.engine_box.configure(state='disabled' if running else 'readonly')
+        for entry in self.starting_entries:
+            entry.configure(state=state)
+        self.clear_starting_button.configure(state=state)
         self.stop_button.configure(state='normal' if running else 'disabled')
 
     def request_stop(self):
